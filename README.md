@@ -41,9 +41,14 @@ Full configuration details (environment variables, `POSTGRES_INITDB_ARGS`, etc.)
 PostgreSQL 14 reaches community end of life on 12 November 2026; Amazon RDS standard support ends on
 2027-02-28, after which RDS either auto-enrols the instance in paid Extended Support or (when it is
 disabled) upgrades it on its own schedule. This section is the tested procedure for OpenLMIS; the
-numbers come from a copy of a production-size database (142 GB on RDS, 21 million large objects, PostGIS)
-upgraded on RDS and — restored into a 14 container, 121 GB on disk — in Docker on an EC2 `m5.2xlarge`, in
-November 2026 (OLMIS-8422). Every figure is a single run, not an average.
+numbers come from copies of two production databases, upgraded in November 2026 (OLMIS-8422):
+
+- **the large database** — 142 GB on RDS, 21 million large objects, PostGIS; upgraded on RDS and,
+  restored into a 14 container (121 GB on disk), in Docker on an EC2 `m5.2xlarge`;
+- **the medium database** — 78 GB, 297 tables, no large objects; upgraded in Docker (path A, copy mode)
+  on an EC2 `m5.2xlarge`.
+
+Every figure is a single run, not an average.
 
 ### 1. What changes for OpenLMIS
 
@@ -56,13 +61,13 @@ November 2026 (OLMIS-8422). Every figure is a single run, not an average.
   cannot speak SCRAM (`The authentication type 10 is not supported`) and need either
   `password_encryption = md5` plus a re-set password and an `md5` line in `pg_hba.conf` (RDS accepts
   both: `rds.accepted_password_auth_method = md5+scram`), or a driver bump. md5 still works on 17 and is
-  only deprecated in PostgreSQL 18. Check reporting and integration services built on Spring Boot 1.5
-  as well. `pg_upgrade` keeps the stored hashes as they are, so check them before the
+  only deprecated in PostgreSQL 18. No core service is affected; implementation-specific services still
+  on Spring Boot 1.5 are (verified on two such reporting services). `pg_upgrade` keeps the stored hashes as they are, so check them before the
   upgrade: `select rolname, left(rolpassword, 14) from pg_authid where rolpassword is not null;` —
   `md5…` keeps working for those services, `SCRAM-SHA-256$…` breaks them already on 14 (self-hosted
   only: the RDS master user cannot read `pg_authid`; there, `password_encryption` in the parameter group
-  at the time the password was set is the only evidence). Deployments that set md5 during an earlier
-  upgrade must take this into account; it matters for the path choice — paths B and C start from a
+  at the time the password was set is the only evidence). Whether md5 was set during an earlier
+  upgrade matters for the path choice — paths B and C start from a
   fresh 17 container whose default `pg_hba.conf` accepts only SCRAM, so md5 roles cannot log in there
   (see section 4); path A and the RDS paths carry the old `pg_hba.conf` over.
 - Extensions: PostGIS (facility locations, geographic zone boundaries) and `uuid-ossp`. A major upgrade
@@ -125,7 +130,8 @@ Then:
 1. Take a backup (RDS snapshot or a copy of the data volume) and test that you can restore it (restoring
    a 142 GB RDS snapshot into a new `db.m5.2xlarge` took 8 min 40 s to `available`; the volume then
    loads lazily, section 9). A `pg_dump` of the database alone is not a full backup: it has no roles and
-   no grants (restoring a production dump without them reported 583 `role … does not exist` errors) — keep
+   no grants (restoring the medium database's dump into a cluster without its roles reported 583
+   `role … does not exist` errors) — keep
    `pg_dumpall --globals-only` next to it.
 2. Update PostGIS to the newest version available on the **current** major
    (`alter extension postgis update;` plus `postgis_topology`, `postgis_raster`, `postgis_tiger_geocoder`
@@ -135,19 +141,19 @@ Then:
    Blue/Green creation, and it does not survive `pg_upgrade` anyway. The publication and the
    `reporting_heartbeat` / `debezium_signal` tables survive every path (a whole-database `pg_dump` includes
    publications); re-apply the init SQL if `pg_publication` is empty afterwards.
-4. Plan a window. Measured on the same data: RDS rows on `db.m5.2xlarge` (142 GB), Docker rows on an EC2
-   `m5.2xlarge` with the 121 GB copy, 21 million large objects in both:
+4. Plan a window. Measured on the large database unless noted: RDS rows on `db.m5.2xlarge` (142 GB),
+   Docker rows on an EC2 `m5.2xlarge` (121 GB on disk):
 
 | Path | Application downtime | Total elapsed | Notes |
 |---|---|---|---|
-| A. Docker `pg_upgrade` | link mode ~46 min (+ ~11 min analyze and reindex); copy mode: 21 min for a 78 GB database without large objects, of which ~17 min is the file copy (~4.6 GB/min on a default gp3 volume, 3000 IOPS / 125 MB/s) — expect ~26 min of copy for 121 GB, more on slower disks | ~1 h | copy mode keeps the old volume intact; link mode: no data copy, old cluster unusable after the new one starts |
+| A. Docker `pg_upgrade` | link mode ~46 min (+ ~11 min analyze and reindex); copy mode: 21 min for the medium database, of which ~17 min is the file copy (~4.6 GB/min on a default gp3 volume, 3000 IOPS / 125 MB/s) — expect ~26 min of copy for 121 GB, more on slower disks | ~1 h | copy mode keeps the old volume intact; link mode: no data copy, old cluster unusable after the new one starts |
 | B. Docker dump/restore | ~4.8 h | ~4.8 h | 109 min dump + 136 min restore of the large objects alone; ~45 min without large objects |
 | C. Docker logical replication | ~3 min | ~45 min | 37 min initial sync while production runs; manual copy of large objects and sequences |
 | RDS in-place (Modify) | ~35 min | ~44–47 min to `available` | planner statistics are not carried over: `vacuumdb --analyze-in-stages` after `available` (~30 min on the freshly upgraded 142 GB instance); extensions updated in seconds |
 | RDS Blue/Green | ~13 s (switchover 72 s) | ~1 h deployment | no large-object writes and no reporting stack during the deployment; `REPLICA IDENTITY FULL` on tables without a primary key |
 
-Demo-size databases (ref-distro, ~200 MB) upgrade with path A in seconds. Measured end to end on a copy
-of a production database (78 GB, 297 tables, no large objects, one EC2 `m5.2xlarge`): 34 minutes
+Demo-size databases (ref-distro, ~200 MB) upgrade with path A in seconds. Measured end to end on the medium
+database: 34 minutes
 of downtime for path A in copy mode including the post-upgrade steps, rollback 64 seconds.
 
 ### 3. Path A — Docker, `pg_upgrade` into a new volume (recommended for self-hosted)
@@ -156,8 +162,9 @@ of downtime for path A in copy mode including the post-upgrade steps, rollback 6
 cluster is never modified, so the rollback is to point the deployment back at the old volume, and the new
 volume keeps the stock layout (`<volume>:/var/lib/postgresql/data`, no `PGDATA` override). The price is a
 second volume and the time to copy the relation files: seconds for demo-size data, ~17 minutes for the
-78 GB database on a default gp3 volume (~4.6 GB/min), so expect ~26 minutes for a 121 GB database
-with 21 million large objects on top of the 46 minutes `pg_upgrade` itself needed there in link mode. Link mode (variant below)
+medium database on a default gp3 volume (~4.6 GB/min), so expect ~26 minutes for the large database, on
+top of the 46 minutes `pg_upgrade` needed on it in link mode (driven by its 21 million large objects).
+Link mode (variant below)
 avoids the copy at the cost of a one-off re-layout of the volume and a riskier rollback.
 
 `<old-volume>` below is the real name of the volume your compose file mounts at
@@ -231,12 +238,23 @@ starting (preloaded libraries the image does not ship). Carry the deliberate val
    not rerun it on the half-written directory — recreate `<new-volume>` (copy mode) or restore the volume
    copy (link mode) first. The new `postgresql.conf` comes from the 17 image (`wal_level = logical`);
    `postgresql.auto.conf` (`ALTER SYSTEM` settings) and `pg_hba.conf` are copied by hand — `pg_upgrade`
-   does not carry them over. The last line makes 17 parse its configuration: a parameter removed in 15–17
-   (e.g. `stats_temp_directory`, `vacuum_defer_cleanup_age`) in the copied `postgresql.auto.conf` fails
-   it with `FATAL: configuration file … contains errors`, which `pg_upgrade --check` does not catch and
-   which would otherwise only show up when 17 starts in step 4. The upgrade itself is complete at that
-   point: remove the listed lines from `postgresql.auto.conf` in `<new-volume>`, rerun only the last
-   line, and set a replacement on 17 with `ALTER SYSTEM` in step 7 if one is needed.
+   does not carry them over. The last line makes 17 parse its configuration (it does not load
+   `shared_preload_libraries`): a parameter removed in 15–17 (e.g. `stats_temp_directory`,
+   `vacuum_defer_cleanup_age`) in the copied `postgresql.auto.conf` fails it with
+   `LOG: unrecognized configuration parameter "<name>" in file "…/postgresql.auto.conf" line <n>` and
+   `FATAL: configuration file … contains errors` — `pg_upgrade --check` does not catch it, and it would
+   otherwise only show up when 17 starts in step 4. If `Upgrade Complete` was printed before that
+   `FATAL`, the upgrade itself is done: delete the listed parameters and re-check, then set a replacement
+   on 17 with `ALTER SYSTEM` in step 7 if one is needed (link mode: `-v <volume>:/var/lib/postgresql` and
+   `NEW=/var/lib/postgresql/17/data`):
+
+   ```bash
+   docker run --rm -v <new-volume>:/var/lib/postgresql/new openlmis/postgres-upgrade:14-to-17 bash -ec '
+     NEW=/var/lib/postgresql/new
+     sed -i -E "/^(stats_temp_directory|vacuum_defer_cleanup_age) /d" $NEW/postgresql.auto.conf
+     gosu postgres /usr/lib/postgresql/17/bin/postgres -D $NEW -C wal_level >/dev/null'
+   ```
+
    The copy drops the `host replication postgres 0.0.0.0/0 trust` line that the
    Debezium base appended to every 14 cluster: it allows a passwordless `pg_basebackup` from any host that
    reaches the port, and Debezium does not need it (a logical replication connection is matched by the
@@ -267,8 +285,9 @@ starting (preloaded libraries the image does not ship). Carry the deliberate val
    error-prone form is `COMPOSE_FILE=docker-compose.yml:docker-compose.reporting-stack.yml:docker-compose.pg17.yml`
    in `.env`, after which every plain `docker compose …` command below works unchanged. Use the same file
    list for every later command of this deployment; the rollback is to leave the `pg17` override out
-   (remove the `COMPOSE_FILE` line). If deployments are scripted (e.g. a deploy script that copies `.env` from a
-   credentials checkout and recreates every container), put `OL_POSTGRES_VERSION=17` and `COMPOSE_FILE` where that script takes `.env` from, and
+   (remove the `COMPOSE_FILE` line). If deployments are scripted (e.g. a deploy script that copies `.env`
+   from a credentials checkout and recreates every container), put `OL_POSTGRES_VERSION=17` and
+   `COMPOSE_FILE` where that script takes `.env` from, and
    keep the override file next to the compose file on every machine that deploys — otherwise the next
    deployment silently starts 14 on the old volume again.
 5. Update the extensions:
@@ -309,7 +328,7 @@ before resuming writes, or export those changes first.
 
 `pg_upgrade --link` hard-links the relation files instead of copying them, so both data directories must be
 in the same volume, and the old cluster becomes unusable the moment the new one starts. Use it when there
-is no disk for a second volume or the copy time is not acceptable (link mode took 46 minutes on a 121 GB
+is no disk for a second volume or the copy time is not acceptable (link mode took 46 minutes on the large
 database, dominated by the schema restore of 21 million large objects). Differences from the steps above:
 
 - Before step 3, keep a copy of the volume if you can afford the disk (`cp -a` of 121 GB took 11 minutes on
@@ -364,7 +383,7 @@ database, dominated by the schema restore of 21 million large objects). Differen
   then `OL_POSTGRES_VERSION=14-debezium` with the stock compose file. Writes made on 17 are lost.
 
 Both variants were run end to end on a ref-distro demo database (178 MB: `pg_upgrade` 4 s, data identical
-to the 14 baseline, link-mode rollback verified) and link mode additionally on a 121 GB copy of a production database.
+to the 14 baseline, link-mode rollback verified) and link mode additionally on the large database.
 
 ### 4. Path B — Docker, dump and restore
 
@@ -412,7 +431,8 @@ sequences. Measured: 37 minutes of initial sync, 2.7 minutes of cutover.
    pre-populate the PostGIS tables on 17 — exclude the extension schemas `postgis`, `tiger`,
    `tiger_data`, `topology` from the publication).
 2. On 14: `alter table ... replica identity full` on every table without a primary key (26 in the application
-   schemas of the 121 GB database; 28 with `reports` and `tiger`), otherwise UPDATE/DELETE on them fail on production as soon as the publication exists. Create
+   schemas of the large database, 28 with its reporting and `tiger` schemas), otherwise UPDATE/DELETE on
+   them fail on production as soon as the publication exists. Create
    the publication with an explicit table list (all application schemas).
 3. On 17: `create subscription ... with (copy_data = true)`; wait until every row of
    `pg_subscription_rel` has `srsubstate = 'r'`.
@@ -528,7 +548,7 @@ at switchover. Hard constraints found in the test:
   service that writes large objects (hapifhir, dhis2-integration) for the whole hour.
 - UPDATE/DELETE on tables without a primary key fail on production for the whole deployment
   (`cannot update table ... does not have a replica identity and publishes updates`) — set
-  `replica identity full` on them first (28 tables in the 121 GB database, among them
+  `replica identity full` on them first (28 tables in the large database, among them
   `auth.oauth_access_token` and `requisition.available_products`).
 - DDL is not replicated (no Flyway migrations, no deployments during the window).
 - Green does not get the extension updates nor statistics: run `postgis_extensions_upgrade()` and
@@ -574,7 +594,7 @@ After the upgrade, before application writes resume:
    application is up, re-check the publication table count (path A, step 9).
 
 If writes could not be blocked between steps 3 and 6, use `FORCE=1 SKIP_DBT=1 make recover-slot` instead
-of step 6: it re-snapshots every captured table (30–65 minutes for the 121 GB database); run
+of step 6: it re-snapshots every captured table (30–65 minutes for the large database); run
 `make initial-dbt-build` only after the snapshot has finished (row counts per table, not the connector
 state). Each re-snapshot appends a full copy to the raw tables; purge the previous snapshot's `op = 'r'`
 rows afterwards or the staging models will outgrow the ClickHouse memory limit.
