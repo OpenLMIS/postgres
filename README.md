@@ -209,7 +209,8 @@ starting (preloaded libraries the image does not ship). Carry the deliberate val
      gosu postgres $NEWBIN/pg_upgrade -b $OLDBIN -B $NEWBIN -d $OLD -D $NEW \
        -o "-c shared_preload_libraries="
      cp $OLD/postgresql.auto.conf $NEW/
-     grep -v "^host replication .* 0\.0\.0\.0/0 trust" $OLD/pg_hba.conf > $NEW/pg_hba.conf'
+     grep -v "^host replication .* 0\.0\.0\.0/0 trust" $OLD/pg_hba.conf > $NEW/pg_hba.conf
+     gosu postgres $NEWBIN/postgres -D $NEW -C wal_level >/dev/null'
    ```
 
    The old directory is only read: `postgres` is uid 999 in the 14-debezium image, the helper and the 17
@@ -230,7 +231,13 @@ starting (preloaded libraries the image does not ship). Carry the deliberate val
    not rerun it on the half-written directory — recreate `<new-volume>` (copy mode) or restore the volume
    copy (link mode) first. The new `postgresql.conf` comes from the 17 image (`wal_level = logical`);
    `postgresql.auto.conf` (`ALTER SYSTEM` settings) and `pg_hba.conf` are copied by hand — `pg_upgrade`
-   does not carry them over. The copy drops the `host replication postgres 0.0.0.0/0 trust` line that the
+   does not carry them over. The last line makes 17 parse its configuration: a parameter removed in 15–17
+   (e.g. `stats_temp_directory`, `vacuum_defer_cleanup_age`) in the copied `postgresql.auto.conf` fails
+   it with `FATAL: configuration file … contains errors`, which `pg_upgrade --check` does not catch and
+   which would otherwise only show up when 17 starts in step 4. The upgrade itself is complete at that
+   point: remove the listed lines from `postgresql.auto.conf` in `<new-volume>`, rerun only the last
+   line, and set a replacement on 17 with `ALTER SYSTEM` in step 7 if one is needed.
+   The copy drops the `host replication postgres 0.0.0.0/0 trust` line that the
    Debezium base appended to every 14 cluster: it allows a passwordless `pg_basebackup` from any host that
    reaches the port, and Debezium does not need it (a logical replication connection is matched by the
    `host all all all` line, not by the `replication` keyword).
